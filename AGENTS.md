@@ -2,18 +2,17 @@
 
 ## Commands (Verified)
 - Build (`Release`, `TreatWarningsAsErrors=true`):
-  - `/home/inqus/.dotnet/dotnet build -c Release --no-restore`
+  - `dotnet build -c Release --no-restore`
 - Format check (`.editorconfig` compliance):
-  - `/home/inqus/.dotnet/dotnet format --verify-no-changes --no-restore`
+  - `dotnet format --verify-no-changes --no-restore`
 - Single test (prefer during iteration instead of full suite):
-  - `/home/inqus/.dotnet/dotnet test -c Release --no-build --filter "FullyQualifiedName=ModAgent.Tests.<ClassName>.<MethodName>"`
+  - `dotnet test -c Release --no-build --filter "FullyQualifiedName=ModAgent.Tests.<ClassName>.<MethodName>"`
 - Full test suite (`35` unit tests; live `llama.cpp` test is a no-op unless `MODAGENT_LLAMACPP_URL` is set):
-  - `/home/inqus/.dotnet/dotnet test -c Release --no-build`
+  - `dotnet test -c Release --no-build`
 - NuGet package check:
-  - `/home/inqus/.dotnet/dotnet pack src/ModAgent/ModAgent.csproj -c Release --no-build -o /tmp/modagent_pack`
-- Shell note:
-  - If `dotnet` is already on `PATH`, use `dotnet` instead of `/home/inqus/.dotnet/dotnet`.
-  - In offline/sandboxed shells, always pass `--no-restore`; run `dotnet restore` outside the sandbox only when dependencies change.
+  - `dotnet pack src/ModAgent/ModAgent.csproj -c Release --no-build -o /tmp/modagent_pack`
+- Offline/sandboxed shells:
+  - Always pass `--no-restore` (`--no-build` for `test`/`pack`); run `dotnet restore` only when package references change.
 
 ## Architecture & Boundaries
 - `src/ModAgent` targets `netstandard2.0` (`LangVersion` 9.0, `Nullable` enabled) for `.NET Framework 4.7.2`, Unity Mono (RimWorld, Bannerlord), and `.NET 8+`.
