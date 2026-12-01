@@ -1,0 +1,19 @@
+# Auto-detect text files and normalize line endings to LF in the repo
+* text=auto eol=lf
+
+# C# and project files
+*.cs text diff=csharp
+*.csproj text
+*.props text
+*.targets text
+*.md text
+*.yml text
+*.yaml text
+*.json text
+
+# Visual Studio solution files expect CRLF
+*.sln text eol=crlf
+
+# Scripts
+*.sh text eol=lf
+*.ps1 text eol=crlf
