@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <AssemblyName>ModAgent</AssemblyName>
+    <RootNamespace>ModAgent</RootNamespace>
+    <Version>0.1.0</Version>
+    <PackageId>ModAgent</PackageId>
+    <Description>Lightweight, engine-agnostic C# library for embedding autonomous LLM agents with tool calling, Progressive Disclosure skills, and KV-cache friendly context management into game mods (RimWorld, Bannerlord, Unity/Mono/.NET).</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>llm;agent;tool-calling;rimworld;bannerlord;unity;netstandard20;llamacpp</PackageTags>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  </ItemGroup>
+
+</Project>

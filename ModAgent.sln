@@ -1,0 +1,28 @@
+
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ModAgent", "src\ModAgent\ModAgent.csproj", "{B9A1F310-6C4E-4B1C-8A12-1D2E3F4A5B6C}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ModAgent.Tests", "tests\ModAgent.Tests\ModAgent.Tests.csproj", "{C8D2E421-7D5F-4C2D-9B23-2E3F4A5B6C7D}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{B9A1F310-6C4E-4B1C-8A12-1D2E3F4A5B6C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B9A1F310-6C4E-4B1C-8A12-1D2E3F4A5B6C}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B9A1F310-6C4E-4B1C-8A12-1D2E3F4A5B6C}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B9A1F310-6C4E-4B1C-8A12-1D2E3F4A5B6C}.Release|Any CPU.Build.0 = Release|Any CPU
+		{C8D2E421-7D5F-4C2D-9B23-2E3F4A5B6C7D}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{C8D2E421-7D5F-4C2D-9B23-2E3F4A5B6C7D}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{C8D2E421-7D5F-4C2D-9B23-2E3F4A5B6C7D}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{C8D2E421-7D5F-4C2D-9B23-2E3F4A5B6C7D}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal
