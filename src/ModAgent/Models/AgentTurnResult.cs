@@ -22,6 +22,7 @@ namespace ModAgent.Models
     public sealed class AgentTurnResult
     {
         public string FinalResponse { get; set; } = string.Empty;
+        public string? FinishReason { get; set; }
         public AgentStopReason StopReason { get; set; }
         public int Iterations { get; set; }
         public int PromptTokens { get; set; }

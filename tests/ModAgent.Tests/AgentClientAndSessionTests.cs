@@ -362,5 +362,74 @@ namespace ModAgent.Tests
             Assert.Contains("CompactionStarted", observer.Events);
             Assert.Contains(observer.Events, e => e.StartsWith("CompactionCompleted:"));
         }
+
+        [Fact]
+        public async Task RunTurnAsync_PropagatesFinishReason_Telemetry_AndCustomToolResultTruncator()
+        {
+            var registry = new ToolRegistry();
+            registry.Register("big_json", "Returns long JSON", new Func<string>(() => "{\"items\":[1,2,3,4,5,6,7,8,9]}"));
+
+            var observer = new RecordingObserver();
+            var llm = new FakeLlmProvider()
+                .Enqueue(new LlmResponse
+                {
+                    FinishReason = "tool_calls",
+                    ToolCalls = new List<ToolCall>
+                    {
+                        new ToolCall { Id = "c1", Function = new ToolCallFunction { Name = "big_json", Arguments = "{}" } }
+                    }
+                })
+                .Enqueue(new LlmResponse
+                {
+                    FinishReason = "length",
+                    Content = "Partial output truncated at max_tokens"
+                });
+
+            var options = new AgentClientOptions
+            {
+                SystemPrompt = "Sys",
+                MaxToolResultChars = 15,
+                ToolResultTruncator = (raw, max) => $"{{\"truncated\":true,\"len\":{raw.Length},\"head\":\"{raw.Substring(0, Math.Min(max, raw.Length))}\"}}"
+            };
+
+            var client = new AgentClient(llm, options, registry, observer: observer);
+            using var session = new AgentSession();
+
+            AgentTurnResult result = await client.RunTurnAsync(session, "Inspect items");
+
+            Assert.Equal("length", result.FinishReason);
+            Assert.Contains("FinishReason:length", observer.Events);
+            Assert.Equal(2, observer.PreparedTelemetries.Count);
+            Assert.True(observer.PreparedTelemetries[0].MessagesChars > 0);
+            Assert.True(observer.PreparedTelemetries[0].ToolsSchemaChars > 0);
+            Assert.Equal(1, observer.PreparedTelemetries[0].ToolCount);
+
+            Assert.Single(result.ToolInvocations);
+            Assert.StartsWith("{\"truncated\":true,\"len\":", result.ToolInvocations[0].Result);
+        }
+
+        [Fact]
+        public async Task AgentSession_TryAcquireLock_AndThrowIfSessionBusy_PreventConcurrentWait()
+        {
+            using var session = new AgentSession();
+            Assert.False(session.IsBusy);
+
+            Assert.True(session.TryAcquireLock(out IDisposable? heldLock));
+            Assert.True(session.IsBusy);
+            Assert.False(session.TryAcquireLock(out IDisposable? secondLock));
+            Assert.Null(secondLock);
+
+            var client = new AgentClient(
+                new FakeLlmProvider().Enqueue(new LlmResponse { FinishReason = "stop", Content = "ok" }),
+                new AgentClientOptions { ThrowIfSessionBusy = true });
+
+            await Assert.ThrowsAsync<AgentSessionBusyException>(() => client.RunTurnAsync(session, "Concurrent call"));
+
+            heldLock!.Dispose();
+            Assert.False(session.IsBusy);
+
+            AgentTurnResult ok = await client.RunTurnAsync(session, "Now free");
+            Assert.Equal("ok", ok.FinalResponse);
+        }
     }
 }

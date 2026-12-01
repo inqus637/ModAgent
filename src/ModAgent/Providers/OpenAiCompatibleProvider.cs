@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -96,6 +97,11 @@ namespace ModAgent.Providers
                 TimeSpan? retryAfter = null;
                 bool shouldRetry = false;
 
+                using var timeoutCts = _options.Timeout > TimeSpan.Zero && _options.Timeout != Timeout.InfiniteTimeSpan
+                    ? new CancellationTokenSource(_options.Timeout)
+                    : new CancellationTokenSource();
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+
                 try
                 {
                     using var httpRequest = new HttpRequestMessage(HttpMethod.Post, _endpointUrl);
@@ -111,59 +117,57 @@ namespace ModAgent.Providers
                         httpRequest.Headers.TryAddWithoutValidation(header.Key, header.Value);
                     }
 
-                    using var timeoutCts = _options.Timeout > TimeSpan.Zero && _options.Timeout != Timeout.InfiniteTimeSpan
-                        ? new CancellationTokenSource(_options.Timeout)
-                        : new CancellationTokenSource();
-                    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+                    using HttpResponseMessage httpResponse = await _httpClient
+                        .SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, linkedCts.Token)
+                        .ConfigureAwait(false);
 
-                    HttpResponseMessage httpResponse;
-                    try
+                    string responseBody = await ReadContentAsStringAsync(httpResponse.Content, linkedCts.Token).ConfigureAwait(false);
+
+                    if (!httpResponse.IsSuccessStatusCode)
                     {
-                        httpResponse = await _httpClient.SendAsync(httpRequest, linkedCts.Token).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
-                    {
+                        bool isTransient = retryPolicy.IsRetryableStatus(httpResponse.StatusCode);
                         lastException = new LlmException(
-                            $"LLM request timed out after {_options.Timeout.TotalSeconds:F1}s.",
-                            statusCode: HttpStatusCode.RequestTimeout,
-                            isTransient: true,
-                            innerException: ex);
-                        shouldRetry = attempt + 1 < maxAttempts;
-                        if (!shouldRetry)
+                            $"LLM request failed with HTTP {(int)httpResponse.StatusCode} ({httpResponse.ReasonPhrase}): {TruncateForError(responseBody)}",
+                            statusCode: httpResponse.StatusCode,
+                            responseBody: responseBody,
+                            isTransient: isTransient);
+
+                        if (isTransient && attempt + 1 < maxAttempts)
                         {
-                            throw lastException;
+                            retryAfter = ExtractRetryAfter(httpResponse);
+                            shouldRetry = true;
+                            goto DelayAndRetry;
                         }
 
-                        goto DelayAndRetry;
+                        throw lastException;
                     }
 
-                    using (httpResponse)
+                    return ParseResponse(responseBody);
+                }
+                catch (Exception ex) when (cancellationToken.IsCancellationRequested && IsCancellationOrSocketAbort(ex))
+                {
+                    if (ex is OperationCanceledException)
                     {
-                        string responseBody = await httpResponse.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        throw;
+                    }
 
-                        if (!httpResponse.IsSuccessStatusCode)
-                        {
-                            bool isTransient = retryPolicy.IsRetryableStatus(httpResponse.StatusCode);
-                            lastException = new LlmException(
-                                $"LLM request failed with HTTP {(int)httpResponse.StatusCode} ({httpResponse.ReasonPhrase}): {TruncateForError(responseBody)}",
-                                statusCode: httpResponse.StatusCode,
-                                responseBody: responseBody,
-                                isTransient: isTransient);
+                    throw new OperationCanceledException("The LLM request was canceled by the caller.", ex, cancellationToken);
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested && IsCancellationOrSocketAbort(ex))
+                {
+                    lastException = new LlmException(
+                        $"LLM request timed out after {_options.Timeout.TotalSeconds:F1}s.",
+                        statusCode: HttpStatusCode.RequestTimeout,
+                        isTransient: true,
+                        innerException: ex);
 
-                            if (isTransient && attempt + 1 < maxAttempts)
-                            {
-                                retryAfter = ExtractRetryAfter(httpResponse);
-                                shouldRetry = true;
-                                goto DelayAndRetry;
-                            }
-
-                            throw lastException;
-                        }
-
-                        return ParseResponse(responseBody);
+                    shouldRetry = retryPolicy.RetryOnTimeout && (attempt + 1 < maxAttempts);
+                    if (!shouldRetry)
+                    {
+                        throw lastException;
                     }
                 }
-                catch (HttpRequestException ex)
+                catch (Exception ex) when (ex is HttpRequestException || ex is IOException)
                 {
                     lastException = new LlmException(
                         $"Network error calling LLM endpoint '{_endpointUrl}': {ex.Message}",
@@ -177,10 +181,6 @@ namespace ModAgent.Providers
                     }
                 }
                 catch (LlmException)
-                {
-                    throw;
-                }
-                catch (OperationCanceledException)
                 {
                     throw;
                 }
@@ -199,7 +199,61 @@ namespace ModAgent.Providers
             throw lastException ?? new LlmException("LLM request failed after all retry attempts.");
         }
 
-        internal string BuildRequestJson(LlmRequest request)
+        private static bool IsCancellationOrSocketAbort(Exception ex)
+        {
+            return ex is OperationCanceledException ||
+                   ex is ObjectDisposedException ||
+                   ex is IOException ||
+                   ex is HttpRequestException;
+        }
+
+        private static async Task<string> ReadContentAsStringAsync(HttpContent content, CancellationToken cancellationToken)
+        {
+            if (content == null)
+            {
+                return string.Empty;
+            }
+
+            // Use stream-based copy with CancellationToken so Mono / net472 can abort mid-body reads on timeout/cancellation.
+            using (cancellationToken.Register(() =>
+            {
+                try
+                {
+                    content.Dispose();
+                }
+                catch
+                {
+                    // Best-effort abort for Mono / net472 HttpWebRequest streams.
+                }
+            }))
+            {
+                using Stream stream = await content.ReadAsStreamAsync().ConfigureAwait(false);
+                using var buffer = new MemoryStream();
+                await stream.CopyToAsync(buffer, 81920, cancellationToken).ConfigureAwait(false);
+                byte[] bytes = buffer.ToArray();
+                Encoding encoding = ResolveEncoding(content.Headers.ContentType?.CharSet);
+                return encoding.GetString(bytes, 0, bytes.Length);
+            }
+        }
+
+        private static Encoding ResolveEncoding(string? charset)
+        {
+            if (string.IsNullOrWhiteSpace(charset))
+            {
+                return Encoding.UTF8;
+            }
+
+            try
+            {
+                return Encoding.GetEncoding(charset!.Trim('"', ' '));
+            }
+            catch
+            {
+                return Encoding.UTF8;
+            }
+        }
+
+        public string BuildRequestJson(LlmRequest request)
         {
             var root = new JObject
             {
@@ -241,6 +295,12 @@ namespace ModAgent.Providers
                 }
 
                 root["tools"] = toolsArray;
+
+                LlmToolChoice? toolChoice = request.ToolChoice ?? _options.DefaultToolChoice;
+                if (toolChoice != null)
+                {
+                    root["tool_choice"] = toolChoice.ToJToken();
+                }
             }
 
             MergeExtraParameters(root, _options.ExtraBodyParameters);

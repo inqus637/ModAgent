@@ -104,5 +104,48 @@ namespace ModAgent.Tests
             Assert.Equal("tiny-summarizer", summaryProvider.RecordedRequests[0].Model);
             Assert.Empty(mainProvider.RecordedRequests);
         }
+
+        [Fact]
+        public async Task CompactAsync_SoftPrunesOldestToolResultsFirst_WithoutCallingLlm_AndProtectsLatestToolGroup()
+        {
+            var llmProvider = new FakeLlmProvider(); // Should NOT be called!
+            var compactor = new ContextCompactor(new CompactionOptions
+            {
+                MaxContextTokens = 1000,
+                CompactTriggerTokens = 500,
+                CompactTargetTokens = 200,
+                PreserveLastMessages = 2,
+                EnableSoftToolPruning = true,
+                PreserveRecentToolGroups = 1,
+                SoftPruningPlaceholder = "[pruned]"
+            });
+
+            var session = new AgentSession();
+            // Old tool group #1 (should be pruned)
+            session.History.Add(ChatMessage.User("Turn 1"));
+            session.History.Add(ChatMessage.Assistant(null, new List<ToolCall>
+            {
+                new ToolCall { Id = "c1", Function = new ToolCallFunction { Name = "scan", Arguments = "{}" } }
+            }));
+            session.History.Add(ChatMessage.Tool("c1", "scan", new string('R', 1600)));
+
+            // Recent tool group #2 (must NOT be pruned!)
+            string recentPayload = new string('L', 200);
+            session.History.Add(ChatMessage.Assistant(null, new List<ToolCall>
+            {
+                new ToolCall { Id = "c2", Function = new ToolCallFunction { Name = "scan", Arguments = "{}" } }
+            }));
+            session.History.Add(ChatMessage.Tool("c2", "scan", recentPayload));
+            session.History.Add(ChatMessage.Assistant("Done."));
+
+            CompactionResult result = await compactor.CompactAsync(session, llmProvider, new HeuristicTokenCounter());
+
+            Assert.True(result.Compacted);
+            Assert.Equal(1, result.PrunedToolResultsCount);
+            Assert.Equal(0, result.CompactedMessageCount);
+            Assert.Equal("[pruned]", session.History[2].Content);
+            Assert.Equal(recentPayload, session.History[4].Content);
+            Assert.Empty(llmProvider.RecordedRequests);
+        }
     }
 }

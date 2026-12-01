@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-01
+
+### Added
+- Explicit `LlmToolChoice` support (`Auto`, `None`, `Required`, `Function(name)`) in `LlmRequest` and `OpenAiProviderOptions.DefaultToolChoice`.
+- `RetryPolicy.RetryOnTimeout` (default `false`) separating timeout retries from transient network/429/5xx retries.
+- `AgentTurnResult.FinishReason` and `IAgentObserver.OnResponseFinishReason` (+ `AgentObserverBase` helper) to surface `finish_reason` (e.g. `"length"`).
+- `LlmRequestTelemetry` and `OnRequestPrepared` callback/event reporting message & tool schema character sizes before sending requests.
+- `AgentClientOptions.ToolResultTruncator` (`Func<string, int, string>?`) for custom JSON-safe tool result truncation.
+- Soft tool-result pruning in `ContextCompactor` (`EnableSoftToolPruning`, `SoftPruningPlaceholder`, `PreserveRecentToolGroups`, `CompactionResult.PrunedToolResultsCount`) to replace old `role="tool"` bodies oldest-first without invoking LLM summarization.
+- Non-blocking `AgentSession.TryAcquireLock`, `AgentSession.IsBusy`, `AgentClientOptions.ThrowIfSessionBusy`, and `AgentSessionBusyException`.
+
+### Changed
+- `OpenAiCompatibleProvider` now reads HTTP response bodies via `ReadAsStreamAsync` + `CopyToAsync(..., cancellationToken)` with `ObjectDisposedException`/`IOException` handling for Mono / `.NET Framework 4.7.2` cancellation and timeout safety.
+- Removed HTTP `408` from default `RetryPolicy.RetryableStatusCodes` (controlled by `RetryOnTimeout`).
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

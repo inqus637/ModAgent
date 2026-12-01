@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
@@ -202,6 +203,136 @@ namespace ModAgent.Tests
                 provider.CompleteAsync(new LlmRequest { Messages = new[] { ChatMessage.User("Hi") } }, cts.Token));
 
             Assert.Equal(1, handler.CallCount);
+        }
+
+        [Fact]
+        public void BuildRequestJson_EmitsToolChoiceVariants_AndOmitsWhenNoTools()
+        {
+            var options = new OpenAiProviderOptions { BaseUrl = "http://localhost:8080" };
+            using var provider = new OpenAiCompatibleProvider(options);
+
+            var tools = new[]
+            {
+                new LlmToolDefinition
+                {
+                    Name = "ping",
+                    Description = "Ping",
+                    ParametersSchema = new JObject { ["type"] = "object", ["properties"] = new JObject() }
+                }
+            };
+
+            // Default tool_choice is "auto" when tools are provided
+            JObject defaultBody = JObject.Parse(provider.BuildRequestJson(new LlmRequest
+            {
+                Messages = new[] { ChatMessage.User("Hi") },
+                Tools = tools
+            }));
+            Assert.Equal("auto", defaultBody["tool_choice"]?.ToString());
+
+            // Explicit function tool_choice
+            JObject fnBody = JObject.Parse(provider.BuildRequestJson(new LlmRequest
+            {
+                Messages = new[] { ChatMessage.User("Hi") },
+                Tools = tools,
+                ToolChoice = LlmToolChoice.Function("ping")
+            }));
+            Assert.Equal("function", fnBody["tool_choice"]?["type"]?.ToString());
+            Assert.Equal("ping", fnBody["tool_choice"]?["function"]?["name"]?.ToString());
+
+            // No tools -> tool_choice omitted
+            JObject noToolsBody = JObject.Parse(provider.BuildRequestJson(new LlmRequest
+            {
+                Messages = new[] { ChatMessage.User("Hi") },
+                ToolChoice = LlmToolChoice.Required
+            }));
+            Assert.Null(noToolsBody["tool_choice"]);
+        }
+
+        [Fact]
+        public async Task CompleteAsync_TimeoutDuringStreamBodyRead_DoesNotRetryByDefault_AndRetriesWhenEnabled()
+        {
+            var hangingContent = new HangingStreamHttpContent();
+            var handler = new MockHttpMessageHandler((_, _, _) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new HangingStreamHttpContent() }));
+
+            using var http = new HttpClient(handler);
+
+            // Default RetryOnTimeout = false -> only 1 attempt on timeout
+            using var noRetryProvider = new OpenAiCompatibleProvider(new OpenAiProviderOptions
+            {
+                BaseUrl = "http://localhost:8080",
+                Timeout = TimeSpan.FromMilliseconds(40),
+                RetryPolicy = new RetryPolicy { MaxRetries = 3, InitialDelay = TimeSpan.FromMilliseconds(5), RetryOnTimeout = false }
+            }, http);
+
+            LlmException ex = await Assert.ThrowsAsync<LlmException>(() =>
+                noRetryProvider.CompleteAsync(new LlmRequest { Messages = new[] { ChatMessage.User("Hi") } }));
+
+            Assert.Equal(HttpStatusCode.RequestTimeout, ex.StatusCode);
+            Assert.Equal(1, handler.CallCount);
+
+            // RetryOnTimeout = true -> retries MaxRetries + 1 times
+            var handler2 = new MockHttpMessageHandler((_, _, _) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new HangingStreamHttpContent() }));
+            using var http2 = new HttpClient(handler2);
+            using var retryProvider = new OpenAiCompatibleProvider(new OpenAiProviderOptions
+            {
+                BaseUrl = "http://localhost:8080",
+                Timeout = TimeSpan.FromMilliseconds(35),
+                RetryPolicy = new RetryPolicy { MaxRetries = 2, InitialDelay = TimeSpan.FromMilliseconds(5), UseJitter = false, RetryOnTimeout = true }
+            }, http2);
+
+            await Assert.ThrowsAsync<LlmException>(() =>
+                retryProvider.CompleteAsync(new LlmRequest { Messages = new[] { ChatMessage.User("Hi") } }));
+
+            Assert.Equal(3, handler2.CallCount);
+        }
+
+        [Fact]
+        public async Task CompleteAsync_Http408_DoesNotRetryByDefault()
+        {
+            var handler = new MockHttpMessageHandler((_, _, _) =>
+                Task.FromResult(MockHttpMessageHandler.JsonResponse(HttpStatusCode.RequestTimeout, "timeout")));
+
+            using var http = new HttpClient(handler);
+            using var provider = new OpenAiCompatibleProvider(new OpenAiProviderOptions
+            {
+                BaseUrl = "http://localhost:8080",
+                RetryPolicy = new RetryPolicy { MaxRetries = 3, InitialDelay = TimeSpan.FromMilliseconds(5) }
+            }, http);
+
+            LlmException ex = await Assert.ThrowsAsync<LlmException>(() =>
+                provider.CompleteAsync(new LlmRequest { Messages = new[] { ChatMessage.User("Hi") } }));
+
+            Assert.Equal(HttpStatusCode.RequestTimeout, ex.StatusCode);
+            Assert.Equal(1, handler.CallCount);
+        }
+
+        private sealed class HangingStreamHttpContent : HttpContent
+        {
+            protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => Task.CompletedTask;
+            protected override bool TryComputeLength(out long length) { length = 0; return false; }
+            protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult<Stream>(new HangingStream());
+        }
+
+        private sealed class HangingStream : Stream
+        {
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => 0; set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                await Task.Delay(5000, cancellationToken).ConfigureAwait(false);
+                return 0;
+            }
         }
     }
 }

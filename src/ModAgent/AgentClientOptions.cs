@@ -1,4 +1,6 @@
+using System;
 using ModAgent.Models;
+using ModAgent.Providers;
 
 namespace ModAgent
 {
@@ -25,6 +27,23 @@ namespace ModAgent
         /// Maximum character length for a single tool result before truncation. Set to 0 or negative to disable truncation.
         /// </summary>
         public int MaxToolResultChars { get; set; } = 16000;
+
+        /// <summary>
+        /// Optional custom truncator invoked instead of default substring truncation when a tool result exceeds
+        /// <see cref="MaxToolResultChars"/>. Receives <c>(result, maxChars)</c> and returns the truncated string.
+        /// </summary>
+        public Func<string, int, string>? ToolResultTruncator { get; set; }
+
+        /// <summary>
+        /// When true, concurrent <c>RunTurnAsync</c> calls on a busy session immediately throw <see cref="AgentSessionBusyException"/>
+        /// instead of waiting in queue on the session lock.
+        /// </summary>
+        public bool ThrowIfSessionBusy { get; set; } = false;
+
+        /// <summary>
+        /// Optional <c>tool_choice</c> passed on requests that include tools. If null, the provider's default applies.
+        /// </summary>
+        public LlmToolChoice? ToolChoice { get; set; }
 
         /// <summary>
         /// Maximum context window size in tokens (used for usage reporting and default compaction threshold).
