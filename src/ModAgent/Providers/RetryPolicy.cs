@@ -18,9 +18,14 @@ namespace ModAgent.Providers
         public TimeSpan MaxDelay { get; set; } = TimeSpan.FromSeconds(15);
         public bool UseJitter { get; set; } = true;
 
+        /// <summary>
+        /// Whether to retry when a request times out (client timeout or HTTP 408).
+        /// Disabled by default so long LLM timeouts are not multiplied across retry attempts.
+        /// </summary>
+        public bool RetryOnTimeout { get; set; } = false;
+
         public HashSet<int> RetryableStatusCodes { get; } = new HashSet<int>
         {
-            408, // Request Timeout
             429, // Too Many Requests
             500, // Internal Server Error
             502, // Bad Gateway
@@ -32,6 +37,11 @@ namespace ModAgent.Providers
 
         public bool IsRetryableStatus(HttpStatusCode statusCode)
         {
+            if (statusCode == HttpStatusCode.RequestTimeout)
+            {
+                return RetryOnTimeout || RetryableStatusCodes.Contains(408);
+            }
+
             return RetryableStatusCodes.Contains((int)statusCode);
         }
 
