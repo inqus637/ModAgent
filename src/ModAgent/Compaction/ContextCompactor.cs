@@ -69,14 +69,48 @@ namespace ModAgent.Compaction
                 };
             }
 
+            int prunedCount = 0;
+            int tokensCurrent = tokensBefore;
+
+            if (Options.EnableSoftToolPruning)
+            {
+                (prunedCount, tokensCurrent) = await SoftPruneOldToolResultsAsync(
+                    session,
+                    tokenCounter,
+                    tokensBefore,
+                    Options.EffectiveTargetTokens,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (prunedCount > 0)
+                {
+                    session.HasActualUsage = false;
+                    session.HistoryCountAtLastUsage = 0;
+                    session.EstimatedContextTokens = tokensCurrent;
+
+                    if (!ShouldCompact(tokensCurrent))
+                    {
+                        _logger.Log(AgentLogLevel.Debug, $"Soft-pruned {prunedCount} old tool result(s) ({tokensBefore} -> {tokensCurrent} tokens), skipping LLM summarization.");
+                        return new CompactionResult
+                        {
+                            Compacted = true,
+                            PrunedToolResultsCount = prunedCount,
+                            CompactedMessageCount = 0,
+                            TokensBefore = tokensBefore,
+                            TokensAfter = tokensCurrent
+                        };
+                    }
+                }
+            }
+
             int preserveCount = Math.Max(0, Options.PreserveLastMessages);
             if (session.History.Count <= preserveCount || session.History.Count <= 1)
             {
                 return new CompactionResult
                 {
-                    Compacted = false,
+                    Compacted = prunedCount > 0,
+                    PrunedToolResultsCount = prunedCount,
                     TokensBefore = tokensBefore,
-                    TokensAfter = tokensBefore
+                    TokensAfter = tokensCurrent
                 };
             }
 
@@ -103,9 +137,10 @@ namespace ModAgent.Compaction
                 _logger.Log(AgentLogLevel.Debug, "Compaction skipped: no safe cut boundary before preserved messages.");
                 return new CompactionResult
                 {
-                    Compacted = false,
+                    Compacted = prunedCount > 0,
+                    PrunedToolResultsCount = prunedCount,
                     TokensBefore = tokensBefore,
-                    TokensAfter = tokensBefore
+                    TokensAfter = tokensCurrent
                 };
             }
 
@@ -128,12 +163,13 @@ namespace ModAgent.Compaction
             string newSummary = summaryResponse.Content?.Trim() ?? string.Empty;
             if (string.IsNullOrWhiteSpace(newSummary))
             {
-                _logger.Log(AgentLogLevel.Warning, "Summarizer returned an empty summary; aborting compaction.");
+                _logger.Log(AgentLogLevel.Warning, "Summarizer returned an empty summary; aborting LLM summarization.");
                 return new CompactionResult
                 {
-                    Compacted = false,
+                    Compacted = prunedCount > 0,
+                    PrunedToolResultsCount = prunedCount,
                     TokensBefore = tokensBefore,
-                    TokensAfter = tokensBefore
+                    TokensAfter = tokensCurrent
                 };
             }
 
@@ -148,11 +184,129 @@ namespace ModAgent.Compaction
             return new CompactionResult
             {
                 Compacted = true,
+                PrunedToolResultsCount = prunedCount,
                 CompactedMessageCount = cutIndex,
                 TokensBefore = tokensBefore,
                 TokensAfter = tokensAfter,
                 Summary = newSummary
             };
+        }
+
+        /// <summary>
+        /// Replaces oldest <c>role="tool"</c> message bodies with <see cref="CompactionOptions.SoftPruningPlaceholder"/>
+        /// until tokens reach <paramref name="targetTokens"/>, never touching the most recent
+        /// <see cref="CompactionOptions.PreserveRecentToolGroups"/> tool-call group(s).
+        /// </summary>
+        public async Task<(int PrunedCount, int EstimatedTokensAfter)> SoftPruneOldToolResultsAsync(
+            AgentSession session,
+            ITokenCounter tokenCounter,
+            int currentTokens,
+            int targetTokens,
+            CancellationToken cancellationToken = default)
+        {
+            if (session == null)
+            {
+                throw new ArgumentNullException(nameof(session));
+            }
+
+            if (tokenCounter == null)
+            {
+                throw new ArgumentNullException(nameof(tokenCounter));
+            }
+
+            int protectedStart = FindSoftPruningProtectedStartIndex(
+                session.History,
+                Options.PreserveRecentToolGroups,
+                Options.PreserveLastMessages);
+
+            if (protectedStart <= 0)
+            {
+                return (0, currentTokens);
+            }
+
+            string placeholder = string.IsNullOrEmpty(Options.SoftPruningPlaceholder)
+                ? "[pruned old tool output]"
+                : Options.SoftPruningPlaceholder;
+            int placeholderTokens = await tokenCounter.CountTokensAsync(placeholder, cancellationToken).ConfigureAwait(false);
+
+            int prunedCount = 0;
+            int runningTokens = currentTokens;
+
+            for (int i = 0; i < protectedStart; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                ChatMessage msg = session.History[i];
+                if (msg.Role != ChatRole.Tool || string.IsNullOrEmpty(msg.Content))
+                {
+                    continue;
+                }
+
+                if (string.Equals(msg.Content, placeholder, StringComparison.Ordinal) ||
+                    msg.Content!.Length <= placeholder.Length)
+                {
+                    continue;
+                }
+
+                int originalTokens = await tokenCounter.CountTokensAsync(msg.Content!, cancellationToken).ConfigureAwait(false);
+                int saved = Math.Max(0, originalTokens - placeholderTokens);
+                if (saved == 0)
+                {
+                    continue;
+                }
+
+                msg.Content = placeholder;
+                prunedCount++;
+                runningTokens = Math.Max(0, runningTokens - saved);
+
+                if (runningTokens <= targetTokens)
+                {
+                    break;
+                }
+            }
+
+            return (prunedCount, runningTokens);
+        }
+
+        public static int FindSoftPruningProtectedStartIndex(
+            IReadOnlyList<ChatMessage> history,
+            int preserveRecentToolGroups,
+            int preserveLastMessages)
+        {
+            if (history.Count == 0)
+            {
+                return 0;
+            }
+
+            int protectedStart = history.Count - Math.Max(0, preserveLastMessages);
+            if (protectedStart < 0)
+            {
+                protectedStart = 0;
+            }
+
+            int groupsRemaining = Math.Max(0, preserveRecentToolGroups);
+            if (groupsRemaining > 0)
+            {
+                for (int i = history.Count - 1; i >= 0; i--)
+                {
+                    ChatMessage msg = history[i];
+                    if (msg.Role == ChatRole.Assistant && msg.ToolCalls != null && msg.ToolCalls.Count > 0)
+                    {
+                        groupsRemaining--;
+                        if (i < protectedStart)
+                        {
+                            protectedStart = i;
+                        }
+
+                        if (groupsRemaining == 0)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            return protectedStart;
         }
 
         /// <summary>
