@@ -92,16 +92,24 @@ namespace ModAgent.Tests
         }
     }
 
-    internal sealed class RecordingObserver : IAgentObserver
+    internal sealed class RecordingObserver : AgentObserverBase
     {
         public List<string> Events { get; } = new List<string>();
+        public List<LlmRequestTelemetry> PreparedTelemetries { get; } = new List<LlmRequestTelemetry>();
 
-        public void OnRequestStarted() => Events.Add("RequestStarted");
-        public void OnRequestCompleted() => Events.Add("RequestCompleted");
-        public void OnToolExecuting(string toolName, string argsJson) => Events.Add($"ToolExecuting:{toolName}");
-        public void OnToolExecuted(string toolName, string result, long durationMs, bool isError) => Events.Add($"ToolExecuted:{toolName}:err={isError}");
-        public void OnCompactionStarted() => Events.Add("CompactionStarted");
-        public void OnCompactionCompleted(int tokensBefore, int tokensAfter) => Events.Add($"CompactionCompleted:{tokensBefore}->{tokensAfter}");
-        public void OnUsageUpdated(int promptTokens, int completionTokens, int maxContextTokens) => Events.Add($"UsageUpdated:{promptTokens}/{completionTokens}/{maxContextTokens}");
+        public override void OnRequestPrepared(LlmRequestTelemetry telemetry)
+        {
+            PreparedTelemetries.Add(telemetry);
+            Events.Add($"RequestPrepared:msgs={telemetry.MessageCount},chars={telemetry.TotalChars}");
+        }
+
+        public override void OnRequestStarted() => Events.Add("RequestStarted");
+        public override void OnResponseFinishReason(string? finishReason) => Events.Add($"FinishReason:{finishReason}");
+        public override void OnRequestCompleted() => Events.Add("RequestCompleted");
+        public override void OnToolExecuting(string toolName, string argsJson) => Events.Add($"ToolExecuting:{toolName}");
+        public override void OnToolExecuted(string toolName, string result, long durationMs, bool isError) => Events.Add($"ToolExecuted:{toolName}:err={isError}");
+        public override void OnCompactionStarted() => Events.Add("CompactionStarted");
+        public override void OnCompactionCompleted(int tokensBefore, int tokensAfter) => Events.Add($"CompactionCompleted:{tokensBefore}->{tokensAfter}");
+        public override void OnUsageUpdated(int promptTokens, int completionTokens, int maxContextTokens) => Events.Add($"UsageUpdated:{promptTokens}/{completionTokens}/{maxContextTokens}");
     }
 }

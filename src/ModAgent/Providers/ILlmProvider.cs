@@ -15,10 +15,59 @@ namespace ModAgent.Providers
         public JObject ParametersSchema { get; set; } = new JObject();
     }
 
+    public sealed class LlmToolChoice
+    {
+        public static readonly LlmToolChoice Auto = new LlmToolChoice("auto");
+        public static readonly LlmToolChoice None = new LlmToolChoice("none");
+        public static readonly LlmToolChoice Required = new LlmToolChoice("required");
+
+        public string? Mode { get; }
+        public string? FunctionName { get; }
+
+        private LlmToolChoice(string? mode, string? functionName = null)
+        {
+            Mode = mode;
+            FunctionName = functionName;
+        }
+
+        public static LlmToolChoice Function(string functionName)
+        {
+            if (string.IsNullOrWhiteSpace(functionName))
+            {
+                throw new ArgumentException("Function name must not be empty.", nameof(functionName));
+            }
+
+            return new LlmToolChoice("function", functionName);
+        }
+
+        public static implicit operator LlmToolChoice(string mode)
+        {
+            return new LlmToolChoice(mode);
+        }
+
+        public JToken ToJToken()
+        {
+            if (!string.IsNullOrWhiteSpace(FunctionName))
+            {
+                return new JObject
+                {
+                    ["type"] = "function",
+                    ["function"] = new JObject
+                    {
+                        ["name"] = FunctionName
+                    }
+                };
+            }
+
+            return new JValue(Mode ?? "auto");
+        }
+    }
+
     public sealed class LlmRequest
     {
         public IReadOnlyList<ChatMessage> Messages { get; set; } = Array.Empty<ChatMessage>();
         public IReadOnlyList<LlmToolDefinition>? Tools { get; set; }
+        public LlmToolChoice? ToolChoice { get; set; }
         public string? Model { get; set; }
         public double? Temperature { get; set; }
         public int? MaxTokens { get; set; }
