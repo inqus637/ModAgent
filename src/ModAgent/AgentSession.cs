@@ -9,6 +9,21 @@ using Newtonsoft.Json;
 namespace ModAgent
 {
     /// <summary>
+    /// Thrown when a turn is started on an <see cref="AgentSession"/> that is already executing another request
+    /// while <see cref="AgentClientOptions.ThrowIfSessionBusy"/> is enabled.
+    /// </summary>
+    public sealed class AgentSessionBusyException : InvalidOperationException
+    {
+        public string SessionId { get; }
+
+        public AgentSessionBusyException(string sessionId)
+            : base($"AgentSession '{sessionId}' is already busy with an active request.")
+        {
+            SessionId = sessionId;
+        }
+    }
+
+    /// <summary>
     /// Persistent, thread-safe conversation state (history, summary, activated skills, token usage) with JSON Save/Load.
     /// </summary>
     public sealed class AgentSession : IDisposable
@@ -51,6 +66,21 @@ namespace ModAgent
 
         [JsonProperty("metadata")]
         public Dictionary<string, string> Metadata { get; set; } = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        [JsonIgnore]
+        public bool IsBusy => _lock.CurrentCount == 0;
+
+        public bool TryAcquireLock(out IDisposable? lockHandle)
+        {
+            if (!_lock.Wait(0))
+            {
+                lockHandle = null;
+                return false;
+            }
+
+            lockHandle = new LockReleaser(_lock);
+            return true;
+        }
 
         public async Task<IDisposable> AcquireLockAsync(CancellationToken cancellationToken = default)
         {

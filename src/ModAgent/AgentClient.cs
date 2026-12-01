@@ -32,7 +32,9 @@ namespace ModAgent
         private readonly List<IAgentObserver> _observers = new List<IAgentObserver>();
         private readonly object _observersLock = new object();
 
+        public event Action<LlmRequestTelemetry>? OnRequestPrepared;
         public event Action? OnRequestStarted;
+        public event Action<string?>? OnResponseFinishReason;
         public event Action? OnRequestCompleted;
         public event Action<string, string>? OnToolExecuting;
         public event Action<string, string, long, bool>? OnToolExecuted;
@@ -112,7 +114,22 @@ namespace ModAgent
                 throw new ArgumentNullException(nameof(userMessage));
             }
 
-            using (await session.AcquireLockAsync(cancellationToken).ConfigureAwait(false))
+            IDisposable sessionLock;
+            if (_options.ThrowIfSessionBusy)
+            {
+                if (!session.TryAcquireLock(out IDisposable? tryLock) || tryLock == null)
+                {
+                    throw new AgentSessionBusyException(session.SessionId);
+                }
+
+                sessionLock = tryLock;
+            }
+            else
+            {
+                sessionLock = await session.AcquireLockAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            using (sessionLock)
             {
                 session.History.Add(ChatMessage.User(userMessage));
 
@@ -145,6 +162,7 @@ namespace ModAgent
                     if (response.ToolCalls == null || response.ToolCalls.Count == 0)
                     {
                         turnResult.FinalResponse = response.Content ?? string.Empty;
+                        turnResult.FinishReason = response.FinishReason;
                         turnResult.StopReason = AgentStopReason.Completed;
                         turnResult.Iterations = iterations;
                         return turnResult;
@@ -220,6 +238,7 @@ namespace ModAgent
                 }
 
                 turnResult.FinalResponse = finalResponse.Content ?? string.Empty;
+                turnResult.FinishReason = finalResponse.FinishReason;
             }
             else
             {
@@ -235,6 +254,9 @@ namespace ModAgent
             AgentTurnResult turnResult,
             CancellationToken cancellationToken)
         {
+            LlmRequestTelemetry telemetry = ComputeRequestTelemetry(request);
+            NotifyRequestPrepared(telemetry);
+
             NotifyRequestStarted();
             LlmResponse response;
             try
@@ -245,6 +267,9 @@ namespace ModAgent
             {
                 NotifyRequestCompleted();
             }
+
+            turnResult.FinishReason = response.FinishReason;
+            NotifyResponseFinishReason(response.FinishReason);
 
             if (response.Usage != null)
             {
@@ -389,7 +414,8 @@ namespace ModAgent
             return new LlmRequest
             {
                 Messages = messages,
-                Tools = tools != null && tools.Count > 0 ? tools : null
+                Tools = tools != null && tools.Count > 0 ? tools : null,
+                ToolChoice = tools != null && tools.Count > 0 ? _options.ToolChoice : null
             };
         }
 
@@ -557,7 +583,7 @@ namespace ModAgent
             }
 
             sw.Stop();
-            result = ApplyToolResultGuard(result, _options.MaxToolResultChars);
+            result = ApplyToolResultGuard(result, _options.MaxToolResultChars, _options.ToolResultTruncator);
 
             NotifyToolExecuted(toolName, result, sw.ElapsedMilliseconds, isError);
 
@@ -572,11 +598,19 @@ namespace ModAgent
             };
         }
 
-        internal static string ApplyToolResultGuard(string result, int maxChars)
+        internal static string ApplyToolResultGuard(
+            string result,
+            int maxChars,
+            Func<string, int, string>? customTruncator = null)
         {
             if (maxChars <= 0 || string.IsNullOrEmpty(result) || result.Length <= maxChars)
             {
                 return result ?? string.Empty;
+            }
+
+            if (customTruncator != null)
+            {
+                return customTruncator(result, maxChars) ?? string.Empty;
             }
 
             int cutLength = maxChars;
@@ -589,11 +623,80 @@ namespace ModAgent
             return result.Substring(0, cutLength) + $"\n... [truncated: {omitted} chars omitted]";
         }
 
+        internal static LlmRequestTelemetry ComputeRequestTelemetry(LlmRequest request)
+        {
+            int messageChars = 0;
+            int messageCount = request.Messages?.Count ?? 0;
+
+            if (request.Messages != null)
+            {
+                for (int i = 0; i < request.Messages.Count; i++)
+                {
+                    ChatMessage msg = request.Messages[i];
+                    if (msg == null)
+                    {
+                        continue;
+                    }
+
+                    messageChars += msg.Content?.Length ?? 0;
+                    messageChars += msg.Name?.Length ?? 0;
+
+                    if (msg.ToolCalls != null)
+                    {
+                        for (int j = 0; j < msg.ToolCalls.Count; j++)
+                        {
+                            ToolCall tc = msg.ToolCalls[j];
+                            messageChars += tc.Function?.Name?.Length ?? 0;
+                            messageChars += tc.Function?.Arguments?.Length ?? 0;
+                        }
+                    }
+                }
+            }
+
+            int toolsSchemaChars = 0;
+            int toolCount = request.Tools?.Count ?? 0;
+            if (request.Tools != null)
+            {
+                for (int i = 0; i < request.Tools.Count; i++)
+                {
+                    LlmToolDefinition tool = request.Tools[i];
+                    if (tool == null)
+                    {
+                        continue;
+                    }
+
+                    toolsSchemaChars += tool.Name?.Length ?? 0;
+                    toolsSchemaChars += tool.Description?.Length ?? 0;
+                    if (tool.ParametersSchema != null)
+                    {
+                        toolsSchemaChars += tool.ParametersSchema.ToString(Newtonsoft.Json.Formatting.None).Length;
+                    }
+                }
+            }
+
+            return new LlmRequestTelemetry
+            {
+                MessageCount = messageCount,
+                MessagesChars = messageChars,
+                ToolCount = toolCount,
+                ToolsSchemaChars = toolsSchemaChars
+            };
+        }
+
         private IAgentObserver[] SnapshotObservers()
         {
             lock (_observersLock)
             {
                 return _observers.ToArray();
+            }
+        }
+
+        private void NotifyRequestPrepared(LlmRequestTelemetry telemetry)
+        {
+            InvokeSafe(() => OnRequestPrepared?.Invoke(telemetry));
+            foreach (IAgentObserver obs in SnapshotObservers())
+            {
+                InvokeSafe(() => obs.OnRequestPrepared(telemetry));
             }
         }
 
@@ -603,6 +706,15 @@ namespace ModAgent
             foreach (IAgentObserver obs in SnapshotObservers())
             {
                 InvokeSafe(() => obs.OnRequestStarted());
+            }
+        }
+
+        private void NotifyResponseFinishReason(string? finishReason)
+        {
+            InvokeSafe(() => OnResponseFinishReason?.Invoke(finishReason));
+            foreach (IAgentObserver obs in SnapshotObservers())
+            {
+                InvokeSafe(() => obs.OnResponseFinishReason(finishReason));
             }
         }
 
