@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using ModAgent.Abstractions;
@@ -430,6 +431,123 @@ namespace ModAgent.Tests
 
             AgentTurnResult ok = await client.RunTurnAsync(session, "Now free");
             Assert.Equal("ok", ok.FinalResponse);
+        }
+
+        private sealed class CountingContextProvider : IContextProvider
+        {
+            public int CallCount { get; private set; }
+            public string Payload { get; set; } = new string('L', 200);
+
+            public Task<string?> GetLiveContextAsync(CancellationToken cancellationToken = default)
+            {
+                CallCount++;
+                return Task.FromResult<string?>(Payload);
+            }
+        }
+
+        [Fact]
+        public async Task RunTurnAsync_RecoversFromContextOverflow_ViaForcedCompactionAndRetry()
+        {
+            var observer = new RecordingObserver();
+            var llm = new FakeLlmProvider()
+                // Attempt 1 hits server n_ctx rejection
+                .Enqueue(_ => throw new LlmException("request exceeds context length (n_ctx=1024)", HttpStatusCode.BadRequest))
+                // Forced summarization inside ContextCompactor succeeds (or falls back deterministically)
+                .Enqueue(new LlmResponse { Content = "Compact summary before retry." })
+                // Retry succeeds with compacted session
+                .Enqueue(new LlmResponse { FinishReason = "stop", Content = "Recovered after compaction." });
+
+            var compactor = new ContextCompactor(new CompactionOptions
+            {
+                MaxContextTokens = 10000,
+                PreserveLastMessages = 2,
+                EnableDeterministicFallback = true
+            });
+
+            var options = new AgentClientOptions
+            {
+                SystemPrompt = "Sys",
+                EnableOverflowRecovery = true
+            };
+
+            var client = new AgentClient(llm, options, compactor: compactor, observer: observer);
+            using var session = new AgentSession();
+            session.History.Add(ChatMessage.User("Old task 1"));
+            session.History.Add(ChatMessage.Assistant("Old reply 1"));
+            session.History.Add(ChatMessage.User("Old task 2"));
+            session.History.Add(ChatMessage.Assistant("Old reply 2"));
+
+            AgentTurnResult res = await client.RunTurnAsync(session, "Current question");
+            Assert.True(res.CompactionTriggered);
+            Assert.Equal("Recovered after compaction.", res.FinalResponse);
+            Assert.Equal("Compact summary before retry.", session.Summary);
+            Assert.Contains("CompactionStarted", observer.Events);
+        }
+
+        [Fact]
+        public async Task RunTurnAsync_RollsBackDanglingToolCallTurn_OnFailure()
+        {
+            var registry = new ToolRegistry();
+            registry.Register("ping", "Ping tool", new Func<string>(() => "pong"));
+
+            var llm = new FakeLlmProvider()
+                .Enqueue(new LlmResponse
+                {
+                    FinishReason = "tool_calls",
+                    ToolCalls = new List<ToolCall>
+                    {
+                        new ToolCall { Id = "c1", Function = new ToolCallFunction { Name = "ping", Arguments = "{}" } }
+                    }
+                })
+                .Enqueue(_ => throw new LlmException("upstream crash", HttpStatusCode.InternalServerError));
+
+            var client = new AgentClient(llm, new AgentClientOptions
+            {
+                SystemPrompt = "Sys",
+                RollbackIncompleteTurnOnFailure = true
+            }, registry);
+
+            using var session = new AgentSession();
+            session.History.Add(ChatMessage.User("Healthy prior"));
+            session.History.Add(ChatMessage.Assistant("Healthy answer"));
+
+            await Assert.ThrowsAsync<LlmException>(() => client.RunTurnAsync(session, "Broken turn"));
+            Assert.Equal(2, session.History.Count);
+            Assert.Equal("Healthy answer", session.History[1].Content);
+        }
+
+        [Fact]
+        public async Task RunTurnAsync_FetchesLiveContextOncePerIteration_EvenWhenPreTurnCompactionRuns()
+        {
+            var liveProvider = new CountingContextProvider { Payload = new string('S', 400) };
+            var llm = new FakeLlmProvider()
+                .Enqueue(new LlmResponse { Content = "Summary." })
+                .Enqueue(new LlmResponse { FinishReason = "stop", Content = "Turn complete." });
+
+            var compactor = new ContextCompactor(new CompactionOptions
+            {
+                MaxContextTokens = 300,
+                CompactTriggerTokens = 200,
+                CompactTargetTokens = 100,
+                PreserveLastMessages = 2
+            });
+
+            var client = new AgentClient(
+                llm,
+                new AgentClientOptions { SystemPrompt = "Sys" },
+                contextProvider: liveProvider,
+                compactor: compactor);
+
+            using var session = new AgentSession();
+            session.History.Add(ChatMessage.User(new string('A', 200)));
+            session.History.Add(ChatMessage.Assistant(new string('B', 200)));
+            session.History.Add(ChatMessage.User(new string('C', 200)));
+            session.History.Add(ChatMessage.Assistant(new string('D', 200)));
+
+            AgentTurnResult res = await client.RunTurnAsync(session, "Check status");
+            Assert.True(res.CompactionTriggered);
+            Assert.Equal("Turn complete.", res.FinalResponse);
+            Assert.Equal(1, liveProvider.CallCount);
         }
     }
 }

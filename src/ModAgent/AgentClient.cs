@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Net;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -131,77 +132,113 @@ namespace ModAgent
 
             using (sessionLock)
             {
-                session.History.Add(ChatMessage.User(userMessage));
+                int preTurnHistoryCount = session.History.Count;
+                string? preTurnSummary = session.Summary;
 
-                var turnResult = new AgentTurnResult();
-                var skillLock = new object();
-                LoadSkillTool? builtInLoadSkill = CreateBuiltInLoadSkillTool(session, skillLock);
-
-                int iterations = 0;
-
-                while (true)
+                try
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
+                    session.History.Add(ChatMessage.User(userMessage));
 
-                    bool compactedNow = await TryCompactSessionAsync(session, builtInLoadSkill, cancellationToken).ConfigureAwait(false);
-                    if (compactedNow)
+                    var turnResult = new AgentTurnResult();
+                    var skillLock = new object();
+                    LoadSkillTool? builtInLoadSkill = CreateBuiltInLoadSkillTool(session, skillLock);
+
+                    int iterations = 0;
+
+                    while (true)
                     {
-                        turnResult.CompactionTriggered = true;
-                    }
+                        cancellationToken.ThrowIfCancellationRequested();
 
-                    LlmRequest request = await BuildLlmRequestAsync(session, builtInLoadSkill, includeTools: true, cancellationToken).ConfigureAwait(false);
+                        string? liveContext = await FetchLiveContextAsync(cancellationToken).ConfigureAwait(false);
+                        int staticTokens = await CountStaticPrefixTokensAsync(builtInLoadSkill, includeTools: true, cancellationToken).ConfigureAwait(false);
+                        int liveTokens = await CountLiveContextTokensAsync(liveContext, cancellationToken).ConfigureAwait(false);
 
-                    LlmResponse response = await SendLlmRequestAsync(request, session, turnResult, cancellationToken).ConfigureAwait(false);
+                        bool compactedNow = await TryCompactSessionAsync(session, staticTokens, liveTokens, cancellationToken).ConfigureAwait(false);
+                        if (compactedNow)
+                        {
+                            turnResult.CompactionTriggered = true;
+                        }
 
-                    session.History.Add(ChatMessage.Assistant(response.Content, response.ToolCalls));
-                    if (response.Usage != null)
-                    {
-                        session.HistoryCountAtLastUsage = session.History.Count;
-                    }
-
-                    if (response.ToolCalls == null || response.ToolCalls.Count == 0)
-                    {
-                        turnResult.FinalResponse = response.Content ?? string.Empty;
-                        turnResult.FinishReason = response.FinishReason;
-                        turnResult.StopReason = AgentStopReason.Completed;
-                        turnResult.Iterations = iterations;
-                        return turnResult;
-                    }
-
-                    if (iterations >= _options.MaxToolIterations)
-                    {
-                        return await HandleMaxIterationsReachedAsync(
+                        LlmResponse response = await SendWithOverflowRecoveryAsync(
                             session,
                             builtInLoadSkill,
+                            includeTools: true,
+                            liveContext,
+                            staticTokens,
+                            liveTokens,
                             turnResult,
-                            iterations,
-                            response.Content,
                             cancellationToken).ConfigureAwait(false);
-                    }
 
-                    iterations++;
+                        session.History.Add(ChatMessage.Assistant(response.Content, response.ToolCalls));
+                        if (response.Usage != null)
+                        {
+                            session.HistoryCountAtLastUsage = session.History.Count;
+                        }
 
-                    List<ToolInvocationRecord> records = await ExecuteToolCallsAsync(
-                        response.ToolCalls,
-                        builtInLoadSkill,
-                        cancellationToken).ConfigureAwait(false);
+                        if (response.ToolCalls == null || response.ToolCalls.Count == 0)
+                        {
+                            if (_options.EnableOverflowRecovery &&
+                                _compactor != null &&
+                                string.Equals(response.FinishReason, "length", StringComparison.OrdinalIgnoreCase))
+                            {
+                                bool trimmed = await TryForceCompactSessionAsync(session, staticTokens, liveTokens, cancellationToken).ConfigureAwait(false);
+                                if (trimmed)
+                                {
+                                    turnResult.CompactionTriggered = true;
+                                }
+                            }
 
-                    foreach (ToolInvocationRecord record in records)
-                    {
-                        turnResult.ToolInvocations.Add(record);
-                        session.History.Add(ChatMessage.Tool(record.ToolCallId, record.ToolName, record.Result));
-                    }
+                            turnResult.FinalResponse = response.Content ?? string.Empty;
+                            turnResult.FinishReason = response.FinishReason;
+                            turnResult.StopReason = AgentStopReason.Completed;
+                            turnResult.Iterations = iterations;
+                            return turnResult;
+                        }
 
-                    if (iterations >= _options.MaxToolIterations)
-                    {
-                        return await HandleMaxIterationsReachedAsync(
-                            session,
+                        if (iterations >= _options.MaxToolIterations)
+                        {
+                            return await HandleMaxIterationsReachedAsync(
+                                session,
+                                builtInLoadSkill,
+                                turnResult,
+                                iterations,
+                                response.Content,
+                                cancellationToken).ConfigureAwait(false);
+                        }
+
+                        iterations++;
+
+                        List<ToolInvocationRecord> records = await ExecuteToolCallsAsync(
+                            response.ToolCalls,
                             builtInLoadSkill,
-                            turnResult,
-                            iterations,
-                            null,
                             cancellationToken).ConfigureAwait(false);
+
+                        foreach (ToolInvocationRecord record in records)
+                        {
+                            turnResult.ToolInvocations.Add(record);
+                            session.History.Add(ChatMessage.Tool(record.ToolCallId, record.ToolName, record.Result));
+                        }
+
+                        if (iterations >= _options.MaxToolIterations)
+                        {
+                            return await HandleMaxIterationsReachedAsync(
+                                session,
+                                builtInLoadSkill,
+                                turnResult,
+                                iterations,
+                                null,
+                                cancellationToken).ConfigureAwait(false);
+                        }
                     }
+                }
+                catch
+                {
+                    if (_options.RollbackIncompleteTurnOnFailure)
+                    {
+                        RestoreCleanSessionTail(session, preTurnHistoryCount, preTurnSummary);
+                    }
+
+                    throw;
                 }
             }
         }
@@ -219,15 +256,17 @@ namespace ModAgent
 
             if (_options.ForceFinalResponseOnMaxIterations)
             {
-                LlmRequest finalRequest = await BuildLlmRequestAsync(
+                string? liveContext = await FetchLiveContextAsync(cancellationToken).ConfigureAwait(false);
+                int staticTokens = await CountStaticPrefixTokensAsync(builtInLoadSkill, includeTools: false, cancellationToken).ConfigureAwait(false);
+                int liveTokens = await CountLiveContextTokensAsync(liveContext, cancellationToken).ConfigureAwait(false);
+
+                LlmResponse finalResponse = await SendWithOverflowRecoveryAsync(
                     session,
                     builtInLoadSkill,
                     includeTools: false,
-                    cancellationToken).ConfigureAwait(false);
-
-                LlmResponse finalResponse = await SendLlmRequestAsync(
-                    finalRequest,
-                    session,
+                    liveContext,
+                    staticTokens,
+                    liveTokens,
                     turnResult,
                     cancellationToken).ConfigureAwait(false);
 
@@ -284,9 +323,97 @@ namespace ModAgent
             return response;
         }
 
-        private async Task<bool> TryCompactSessionAsync(
+        private async Task<string?> FetchLiveContextAsync(CancellationToken cancellationToken)
+        {
+            if (_contextProvider == null)
+            {
+                return null;
+            }
+
+            return await _contextProvider.GetLiveContextAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        private async Task<int> CountStaticPrefixTokensAsync(
+            LoadSkillTool? builtInLoadSkill,
+            bool includeTools,
+            CancellationToken cancellationToken)
+        {
+            string staticSystemPrompt = BuildStaticSystemPrompt();
+            int staticTokens = string.IsNullOrEmpty(staticSystemPrompt)
+                ? 0
+                : await _tokenCounter.CountTokensAsync(staticSystemPrompt, cancellationToken).ConfigureAwait(false);
+
+            if (includeTools)
+            {
+                List<LlmToolDefinition> tools = BuildSortedToolDefinitions(builtInLoadSkill);
+                for (int i = 0; i < tools.Count; i++)
+                {
+                    LlmToolDefinition tool = tools[i];
+                    staticTokens += await _tokenCounter.CountTokensAsync(
+                        tool.Name + " " + tool.Description + " " + tool.ParametersSchema.ToString(Newtonsoft.Json.Formatting.None),
+                        cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            return staticTokens;
+        }
+
+        private async Task<int> CountLiveContextTokensAsync(string? liveContext, CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(liveContext))
+            {
+                return 0;
+            }
+
+            string formatted = (_options.LiveContextMessagePrefix ?? string.Empty) + liveContext;
+            return await _tokenCounter.CountTokensAsync(formatted, cancellationToken).ConfigureAwait(false) + 4;
+        }
+
+        private async Task<LlmResponse> SendWithOverflowRecoveryAsync(
             AgentSession session,
             LoadSkillTool? builtInLoadSkill,
+            bool includeTools,
+            string? liveContext,
+            int staticTokens,
+            int liveTokens,
+            AgentTurnResult turnResult,
+            CancellationToken cancellationToken)
+        {
+            const int maxRecoveryAttempts = 2;
+            for (int attempt = 0; ; attempt++)
+            {
+                LlmRequest request = await BuildLlmRequestInternalAsync(
+                    session,
+                    builtInLoadSkill,
+                    includeTools,
+                    hasPreloadedLiveContext: true,
+                    preloadedLiveContext: liveContext,
+                    cancellationToken).ConfigureAwait(false);
+
+                try
+                {
+                    return await SendLlmRequestAsync(request, session, turnResult, cancellationToken).ConfigureAwait(false);
+                }
+                catch (LlmException ex) when (_options.EnableOverflowRecovery &&
+                                              _compactor != null &&
+                                              attempt < maxRecoveryAttempts &&
+                                              IsContextOverflowException(ex))
+                {
+                    bool recovered = await TryForceCompactSessionAsync(session, staticTokens, liveTokens, cancellationToken).ConfigureAwait(false);
+                    if (!recovered)
+                    {
+                        throw;
+                    }
+
+                    turnResult.CompactionTriggered = true;
+                }
+            }
+        }
+
+        private async Task<bool> TryCompactSessionAsync(
+            AgentSession session,
+            int staticTokens,
+            int liveTokens,
             CancellationToken cancellationToken)
         {
             if (_compactor == null)
@@ -294,21 +421,7 @@ namespace ModAgent
                 return false;
             }
 
-            string staticSystemPrompt = BuildStaticSystemPrompt();
-            int staticTokens = await _tokenCounter.CountTokensAsync(staticSystemPrompt, cancellationToken).ConfigureAwait(false);
-
-            List<LlmToolDefinition> tools = BuildSortedToolDefinitions(builtInLoadSkill);
-            if (tools.Count > 0)
-            {
-                foreach (LlmToolDefinition tool in tools)
-                {
-                    staticTokens += await _tokenCounter.CountTokensAsync(
-                        tool.Name + " " + tool.Description + " " + tool.ParametersSchema.ToString(Newtonsoft.Json.Formatting.None),
-                        cancellationToken).ConfigureAwait(false);
-                }
-            }
-
-            int currentTokens = await EstimateCurrentContextTokensAsync(session, staticTokens, cancellationToken).ConfigureAwait(false);
+            int currentTokens = await EstimateCurrentContextTokensAsync(session, staticTokens, liveTokens, cancellationToken).ConfigureAwait(false);
             if (!_compactor.ShouldCompact(currentTokens))
             {
                 return false;
@@ -319,8 +432,52 @@ namespace ModAgent
                 session,
                 _llmProvider,
                 _tokenCounter,
-                staticTokens,
+                staticTokens + liveTokens,
                 cancellationToken).ConfigureAwait(false);
+
+            if (result.Compacted)
+            {
+                NotifyCompactionCompleted(result.TokensBefore, result.TokensAfter);
+            }
+
+            return result.Compacted;
+        }
+
+        private async Task<bool> TryForceCompactSessionAsync(
+            AgentSession session,
+            int staticTokens,
+            int liveTokens,
+            CancellationToken cancellationToken)
+        {
+            if (_compactor == null)
+            {
+                return false;
+            }
+
+            NotifyCompactionStarted();
+            CompactionResult result;
+            if (_compactor is IOverflowCompactor overflowCompactor)
+            {
+                result = await overflowCompactor.ForceCompactAsync(
+                    session,
+                    _llmProvider,
+                    _tokenCounter,
+                    staticTokens + liveTokens,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                session.HasActualUsage = false;
+                session.LastPromptTokens = 0;
+                session.LastCompletionTokens = 0;
+                session.HistoryCountAtLastUsage = 0;
+                result = await _compactor.CompactAsync(
+                    session,
+                    _llmProvider,
+                    _tokenCounter,
+                    staticTokens + liveTokens,
+                    cancellationToken).ConfigureAwait(false);
+            }
 
             if (result.Compacted)
             {
@@ -333,6 +490,7 @@ namespace ModAgent
         private async Task<int> EstimateCurrentContextTokensAsync(
             AgentSession session,
             int staticPrefixTokens,
+            int liveContextTokens,
             CancellationToken cancellationToken)
         {
             if (session.HasActualUsage && session.LastPromptTokens > 0)
@@ -357,17 +515,98 @@ namespace ModAgent
                 : await _tokenCounter.CountTokensAsync(session.Summary!, cancellationToken).ConfigureAwait(false) + 6;
 
             int historyTokens = await _tokenCounter.CountTokensAsync(session.History, cancellationToken).ConfigureAwait(false);
-            return staticPrefixTokens + summaryTokens + historyTokens;
+            return staticPrefixTokens + liveContextTokens + summaryTokens + historyTokens;
+        }
+
+        internal static bool IsContextOverflowException(Exception ex)
+        {
+            for (Exception? cur = ex; cur != null; cur = cur.InnerException)
+            {
+                if (cur is LlmException llmEx)
+                {
+                    if (llmEx.StatusCode == HttpStatusCode.RequestEntityTooLarge)
+                    {
+                        return true;
+                    }
+
+                    if ((llmEx.StatusCode == HttpStatusCode.BadRequest || llmEx.StatusCode == null) &&
+                        (ContainsContextOverflowKeyword(llmEx.Message) || ContainsContextOverflowKeyword(llmEx.ResponseBody)))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ContainsContextOverflowKeyword(string? text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+
+            return text!.IndexOf("n_ctx", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   text.IndexOf("context length", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   text.IndexOf("context_length", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   text.IndexOf("exceeds context", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   text.IndexOf("maximum context", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   text.IndexOf("too many tokens", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   text.IndexOf("prompt is too long", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static void RestoreCleanSessionTail(AgentSession session, int preTurnHistoryCount, string? preTurnSummary)
+        {
+            if (string.Equals(session.Summary, preTurnSummary, StringComparison.Ordinal) &&
+                session.History.Count >= preTurnHistoryCount)
+            {
+                while (session.History.Count > preTurnHistoryCount)
+                {
+                    session.History.RemoveAt(session.History.Count - 1);
+                }
+
+                return;
+            }
+
+            while (session.History.Count > 0)
+            {
+                ChatMessage last = session.History[session.History.Count - 1];
+                if (last.Role == ChatRole.Assistant && last.ToolCalls != null && last.ToolCalls.Count > 0)
+                {
+                    session.History.RemoveAt(session.History.Count - 1);
+                    continue;
+                }
+
+                break;
+            }
         }
 
         /// <summary>
         /// Builds a KV-cache friendly <see cref="LlmRequest"/> with strict static-to-dynamic ordering:
         /// Block 1 (System + sorted skills catalog) -> Block 2 (sorted tools) -> Block 3 (Summary + History) -> Block 4 (Transient Live Context).
         /// </summary>
-        internal async Task<LlmRequest> BuildLlmRequestAsync(
+        internal Task<LlmRequest> BuildLlmRequestAsync(
             AgentSession session,
             LoadSkillTool? builtInLoadSkill,
             bool includeTools,
+            CancellationToken cancellationToken)
+        {
+            return BuildLlmRequestInternalAsync(
+                session,
+                builtInLoadSkill,
+                includeTools,
+                hasPreloadedLiveContext: false,
+                preloadedLiveContext: null,
+                cancellationToken);
+        }
+
+        private async Task<LlmRequest> BuildLlmRequestInternalAsync(
+            AgentSession session,
+            LoadSkillTool? builtInLoadSkill,
+            bool includeTools,
+            bool hasPreloadedLiveContext,
+            string? preloadedLiveContext,
             CancellationToken cancellationToken)
         {
             var messages = new List<ChatMessage>();
@@ -398,17 +637,16 @@ namespace ModAgent
             }
 
             // Block 4 (dynamic, transient): Live game state at the tail (never saved to session history)
-            if (_contextProvider != null)
+            string? liveContext = hasPreloadedLiveContext
+                ? preloadedLiveContext
+                : await FetchLiveContextAsync(cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(liveContext))
             {
-                string? liveContext = await _contextProvider.GetLiveContextAsync(cancellationToken).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(liveContext))
+                messages.Add(new ChatMessage
                 {
-                    messages.Add(new ChatMessage
-                    {
-                        Role = _options.LiveContextMessageRole,
-                        Content = (_options.LiveContextMessagePrefix ?? string.Empty) + liveContext
-                    });
-                }
+                    Role = _options.LiveContextMessageRole,
+                    Content = (_options.LiveContextMessagePrefix ?? string.Empty) + liveContext
+                });
             }
 
             return new LlmRequest

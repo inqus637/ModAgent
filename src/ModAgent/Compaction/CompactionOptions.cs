@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using ModAgent.Providers;
 
 namespace ModAgent.Compaction
@@ -55,12 +56,44 @@ namespace ModAgent.Compaction
         /// <summary>
         /// Optional max tokens for the generated summary.
         /// </summary>
-        public int? SummarizationMaxTokens { get; set; } = 1024;
+        public int? SummarizationMaxTokens { get; set; } = 1536;
 
         /// <summary>
         /// Optional custom system prompt for the summarizer.
         /// </summary>
         public string? SummarizationPrompt { get; set; }
+
+        /// <summary>
+        /// Optional <c>reasoning_effort</c> override sent on summarization requests so thinking tokens do not
+        /// exhaust <see cref="SummarizationMaxTokens"/>. Defaults to <c>"none"</c>; set to <c>null</c> or empty to omit.
+        /// </summary>
+        public string? SummarizationReasoningEffort { get; set; } = "none";
+
+        /// <summary>
+        /// Optional extra JSON body parameters merged into summarization requests (takes precedence over provider defaults).
+        /// </summary>
+        public IDictionary<string, object>? SummarizationExtraBodyParameters { get; set; }
+
+        /// <summary>
+        /// Estimated token size reserved for the generated summary when computing split cut boundaries.
+        /// </summary>
+        public int SummaryBudgetEstimateTokens { get; set; } = 600;
+
+        /// <summary>
+        /// When true, falls back to deterministic local history folding into <c>session.Summary</c>
+        /// if LLM summarization throws or returns an empty response.
+        /// </summary>
+        public bool EnableDeterministicFallback { get; set; } = true;
+
+        /// <summary>
+        /// Maximum character length preserved when deterministic fallback updates <c>session.Summary</c>.
+        /// </summary>
+        public int MaxFallbackSummaryChars { get; set; } = 2400;
+
+        /// <summary>
+        /// Maximum snippet length extracted per assistant/user message during deterministic fallback compaction.
+        /// </summary>
+        public int DeterministicFallbackSnippetChars { get; set; } = 140;
 
         public int EffectiveTriggerTokens =>
             CompactTriggerTokens ?? (int)(MaxContextTokens * 0.80);

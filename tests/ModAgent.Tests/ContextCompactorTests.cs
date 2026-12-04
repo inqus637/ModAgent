@@ -1,5 +1,7 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Threading.Tasks;
 using ModAgent.Compaction;
 using ModAgent.Models;
@@ -146,6 +148,110 @@ namespace ModAgent.Tests
             Assert.Equal("[pruned]", session.History[2].Content);
             Assert.Equal(recentPayload, session.History[4].Content);
             Assert.Empty(llmProvider.RecordedRequests);
+        }
+
+        [Fact]
+        public async Task CompactAsync_ConfiguresReasoningEffortAndExtraBodyParameters()
+        {
+            var provider = new FakeLlmProvider()
+                .Enqueue(new LlmResponse { Content = "Compact summary." })
+                .Enqueue(new LlmResponse { Content = "Custom summary." });
+
+            var compactor = new ContextCompactor(new CompactionOptions
+            {
+                MaxContextTokens = 1000,
+                CompactTriggerTokens = 100,
+                CompactTargetTokens = 50,
+                PreserveLastMessages = 2
+            });
+
+            var session = new AgentSession();
+            session.History.Add(ChatMessage.User(new string('U', 400)));
+            session.History.Add(ChatMessage.Assistant(new string('A', 400)));
+            session.History.Add(ChatMessage.User("Keep 1"));
+            session.History.Add(ChatMessage.Assistant("Keep 2"));
+
+            CompactionResult first = await compactor.CompactAsync(session, provider, new HeuristicTokenCounter());
+            Assert.True(first.Compacted);
+            Assert.Equal(1536, provider.RecordedRequests[0].MaxTokens);
+            Assert.Equal("none", provider.RecordedRequests[0].ExtraBodyParameters!["reasoning_effort"]);
+
+            var customCompactor = new ContextCompactor(new CompactionOptions
+            {
+                MaxContextTokens = 1000,
+                CompactTriggerTokens = 100,
+                CompactTargetTokens = 50,
+                PreserveLastMessages = 2,
+                SummarizationReasoningEffort = null,
+                SummarizationMaxTokens = 2048,
+                SummarizationExtraBodyParameters = new Dictionary<string, object>
+                {
+                    ["thinking"] = false
+                }
+            });
+
+            session.History.Insert(0, ChatMessage.Assistant(new string('B', 400)));
+            session.History.Insert(0, ChatMessage.User(new string('C', 400)));
+            CompactionResult second = await customCompactor.CompactAsync(session, provider, new HeuristicTokenCounter());
+            Assert.True(second.Compacted);
+            Assert.Equal(2048, provider.RecordedRequests[1].MaxTokens);
+            Assert.False(provider.RecordedRequests[1].ExtraBodyParameters!.ContainsKey("reasoning_effort"));
+            Assert.Equal(false, provider.RecordedRequests[1].ExtraBodyParameters!["thinking"]);
+        }
+
+        [Fact]
+        public async Task CompactAsync_FallsBackToDeterministicSummary_WhenLlmSummarizerFails()
+        {
+            var failingProvider = new FakeLlmProvider()
+                .Enqueue(_ => throw new LlmException("summarizer failed", HttpStatusCode.BadRequest));
+
+            var compactor = new ContextCompactor(new CompactionOptions
+            {
+                MaxContextTokens = 1000,
+                CompactTriggerTokens = 20,
+                CompactTargetTokens = 10,
+                PreserveLastMessages = 2,
+                EnableSoftToolPruning = false,
+                EnableDeterministicFallback = true,
+                MaxFallbackSummaryChars = 1200
+            });
+
+            var session = new AgentSession();
+            session.History.Add(ChatMessage.User("Build kitchen"));
+            session.History.Add(ChatMessage.Assistant(null, new List<ToolCall>
+            {
+                new ToolCall { Id = "c1", Function = new ToolCallFunction { Name = "build_room", Arguments = "{}" } }
+            }));
+            session.History.Add(ChatMessage.Tool("c1", "build_room", "{\"ok\":true}"));
+            session.History.Add(ChatMessage.Assistant("Kitchen queued."));
+            session.History.Add(ChatMessage.User("Latest turn"));
+            session.History.Add(ChatMessage.Assistant("Latest reply"));
+
+            CompactionResult res = await compactor.CompactAsync(session, failingProvider, new HeuristicTokenCounter());
+            Assert.True(res.Compacted);
+            Assert.Contains("build_room", session.Summary);
+            Assert.Contains("Kitchen queued.", session.Summary);
+            Assert.Equal(2, session.History.Count);
+        }
+
+        [Fact]
+        public void TryDeterministicCompact_PreservesToolCallGroupBoundaries()
+        {
+            using var session = new AgentSession();
+            session.History.Add(ChatMessage.User("Turn 1"));
+            session.History.Add(ChatMessage.Assistant("Reply 1"));
+            session.History.Add(ChatMessage.Assistant(null, new List<ToolCall>
+            {
+                new ToolCall { Id = "c1", Function = new ToolCallFunction { Name = "scan", Arguments = "{}" } }
+            }));
+            session.History.Add(ChatMessage.Tool("c1", "scan", "ok"));
+            session.History.Add(ChatMessage.Assistant("Done"));
+
+            bool compacted = ContextCompactor.TryDeterministicCompact(session, preserveLastMessages: 2);
+            Assert.True(compacted);
+            Assert.Equal(ChatRole.Assistant, session.History[0].Role);
+            Assert.Equal(3, session.History.Count);
+            Assert.Contains("Reply 1", session.Summary);
         }
     }
 }

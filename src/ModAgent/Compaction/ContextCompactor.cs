@@ -12,8 +12,9 @@ namespace ModAgent.Compaction
 {
     /// <summary>
     /// Batch context compactor with hysteresis that preserves <c>assistant (tool_calls)</c> / <c>tool (result)</c> groups.
+    /// Supports configurable summarization parameters, automatic deterministic fallback, and forced overflow compaction.
     /// </summary>
-    public sealed class ContextCompactor : IContextCompactor
+    public sealed class ContextCompactor : IOverflowCompactor
     {
         private const string DefaultSummarizationSystemPrompt =
             "You are a precise conversation summarizer for an autonomous game agent. " +
@@ -36,12 +37,33 @@ namespace ModAgent.Compaction
             return currentContextTokens >= Options.EffectiveTriggerTokens;
         }
 
-        public async Task<CompactionResult> CompactAsync(
+        public Task<CompactionResult> CompactAsync(
             AgentSession session,
             ILlmProvider defaultProvider,
             ITokenCounter tokenCounter,
             int staticPrefixTokens = 0,
             CancellationToken cancellationToken = default)
+        {
+            return CompactCoreAsync(session, defaultProvider, tokenCounter, staticPrefixTokens, force: false, cancellationToken);
+        }
+
+        public Task<CompactionResult> ForceCompactAsync(
+            AgentSession session,
+            ILlmProvider defaultProvider,
+            ITokenCounter tokenCounter,
+            int staticPrefixTokens = 0,
+            CancellationToken cancellationToken = default)
+        {
+            return CompactCoreAsync(session, defaultProvider, tokenCounter, staticPrefixTokens, force: true, cancellationToken);
+        }
+
+        private async Task<CompactionResult> CompactCoreAsync(
+            AgentSession session,
+            ILlmProvider defaultProvider,
+            ITokenCounter tokenCounter,
+            int staticPrefixTokens,
+            bool force,
+            CancellationToken cancellationToken)
         {
             if (session == null)
             {
@@ -59,7 +81,7 @@ namespace ModAgent.Compaction
             }
 
             int tokensBefore = await EstimateTotalTokensAsync(session, tokenCounter, staticPrefixTokens, cancellationToken).ConfigureAwait(false);
-            if (!ShouldCompact(tokensBefore))
+            if (!force && !ShouldCompact(tokensBefore))
             {
                 return new CompactionResult
                 {
@@ -74,20 +96,20 @@ namespace ModAgent.Compaction
 
             if (Options.EnableSoftToolPruning)
             {
+                int pruneTargetTokens = force ? 0 : Options.EffectiveTargetTokens;
                 (prunedCount, tokensCurrent) = await SoftPruneOldToolResultsAsync(
                     session,
                     tokenCounter,
                     tokensBefore,
-                    Options.EffectiveTargetTokens,
+                    pruneTargetTokens,
                     cancellationToken).ConfigureAwait(false);
 
                 if (prunedCount > 0)
                 {
-                    session.HasActualUsage = false;
-                    session.HistoryCountAtLastUsage = 0;
+                    ResetUsageTracking(session);
                     session.EstimatedContextTokens = tokensCurrent;
 
-                    if (!ShouldCompact(tokensCurrent))
+                    if (!force && !ShouldCompact(tokensCurrent))
                     {
                         _logger.Log(AgentLogLevel.Debug, $"Soft-pruned {prunedCount} old tool result(s) ({tokensBefore} -> {tokensCurrent} tokens), skipping LLM summarization.");
                         return new CompactionResult
@@ -103,7 +125,7 @@ namespace ModAgent.Compaction
             }
 
             int preserveCount = Math.Max(0, Options.PreserveLastMessages);
-            if (session.History.Count <= preserveCount || session.History.Count <= 1)
+            if (session.History.Count <= 1 || (!force && session.History.Count <= preserveCount))
             {
                 return new CompactionResult
                 {
@@ -120,7 +142,8 @@ namespace ModAgent.Compaction
                 perMessageTokens[i] = await tokenCounter.CountTokensAsync(new[] { session.History[i] }, cancellationToken).ConfigureAwait(false);
             }
 
-            int summaryBudgetEstimate = Math.Min(350, Math.Max(32, Options.EffectiveTargetTokens / 4));
+            int maxEstimate = Math.Max(32, Options.SummaryBudgetEstimateTokens);
+            int summaryBudgetEstimate = Math.Min(maxEstimate, Math.Max(32, Options.EffectiveTargetTokens / 4));
             int targetHistoryBudget = Math.Max(1, Options.EffectiveTargetTokens - staticPrefixTokens - summaryBudgetEstimate);
 
             int cutIndex = FindSafeCutIndex(session.History, perMessageTokens, preserveCount, targetHistoryBudget);
@@ -130,6 +153,12 @@ namespace ModAgent.Compaction
                 // Compact everything prior to the preserved tail (respecting tool-call group boundaries).
                 int fallbackCandidate = session.History.Count - Math.Max(1, preserveCount);
                 cutIndex = AdjustCutIndexToSafeBoundary(session.History, fallbackCandidate);
+            }
+
+            if (force && cutIndex <= 0 && session.History.Count > 1)
+            {
+                // Under forced overflow recovery, relax preserveCount toward 1 while keeping tool groups intact.
+                cutIndex = AdjustCutIndexToSafeBoundary(session.History, session.History.Count - 1);
             }
 
             if (cutIndex <= 0)
@@ -152,6 +181,7 @@ namespace ModAgent.Compaction
                 Model = Options.SummarizationModel,
                 Temperature = Options.SummarizationTemperature,
                 MaxTokens = Options.SummarizationMaxTokens,
+                ExtraBodyParameters = BuildSummaryExtraBodyParameters(),
                 Messages = new[]
                 {
                     ChatMessage.System(Options.SummarizationPrompt ?? DefaultSummarizationSystemPrompt),
@@ -159,24 +189,46 @@ namespace ModAgent.Compaction
                 }
             };
 
-            LlmResponse summaryResponse = await provider.CompleteAsync(summaryRequest, cancellationToken).ConfigureAwait(false);
-            string newSummary = summaryResponse.Content?.Trim() ?? string.Empty;
+            string? newSummary = null;
+            try
+            {
+                LlmResponse summaryResponse = await provider.CompleteAsync(summaryRequest, cancellationToken).ConfigureAwait(false);
+                newSummary = summaryResponse.Content?.Trim();
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (Options.EnableDeterministicFallback)
+            {
+                _logger.Log(AgentLogLevel.Warning, $"LLM summarization failed ({ex.Message}); falling back to deterministic compaction.");
+            }
+
             if (string.IsNullOrWhiteSpace(newSummary))
             {
-                _logger.Log(AgentLogLevel.Warning, "Summarizer returned an empty summary; aborting LLM summarization.");
-                return new CompactionResult
+                if (!Options.EnableDeterministicFallback)
                 {
-                    Compacted = prunedCount > 0,
-                    PrunedToolResultsCount = prunedCount,
-                    TokensBefore = tokensBefore,
-                    TokensAfter = tokensCurrent
-                };
+                    _logger.Log(AgentLogLevel.Warning, "Summarizer returned an empty summary; aborting LLM summarization.");
+                    return new CompactionResult
+                    {
+                        Compacted = prunedCount > 0,
+                        PrunedToolResultsCount = prunedCount,
+                        TokensBefore = tokensBefore,
+                        TokensAfter = tokensCurrent
+                    };
+                }
+
+                newSummary = BuildDeterministicSummary(
+                    session.Summary,
+                    session.History,
+                    cutIndex,
+                    Options.MaxFallbackSummaryChars,
+                    Options.DeterministicFallbackSnippetChars);
             }
 
             session.History.RemoveRange(0, cutIndex);
-            session.Summary = newSummary;
-            session.HasActualUsage = false;
-            session.HistoryCountAtLastUsage = 0;
+            session.Summary = string.IsNullOrWhiteSpace(newSummary) ? session.Summary : newSummary;
+            ResetUsageTracking(session);
 
             int tokensAfter = await EstimateTotalTokensAsync(session, tokenCounter, staticPrefixTokens, cancellationToken).ConfigureAwait(false);
             session.EstimatedContextTokens = tokensAfter;
@@ -188,7 +240,7 @@ namespace ModAgent.Compaction
                 CompactedMessageCount = cutIndex,
                 TokensBefore = tokensBefore,
                 TokensAfter = tokensAfter,
-                Summary = newSummary
+                Summary = session.Summary
             };
         }
 
@@ -454,6 +506,163 @@ namespace ModAgent.Compaction
             }
 
             return sb.ToString();
+        }
+
+        /// <summary>
+        /// Deterministically folds the oldest safe prefix of <paramref name="session"/> into <c>session.Summary</c>
+        /// without invoking an LLM, preserving <c>assistant(tool_calls)</c>/<c>tool</c> boundaries.
+        /// </summary>
+        public static bool TryDeterministicCompact(
+            AgentSession session,
+            int preserveLastMessages = 4,
+            int maxSummaryChars = 2400,
+            int snippetChars = 140)
+        {
+            if (session == null || session.History.Count <= 1)
+            {
+                return false;
+            }
+
+            int keep = Math.Max(1, preserveLastMessages);
+            int candidate = Math.Max(1, session.History.Count - keep);
+            int cutIndex = AdjustCutIndexToSafeBoundary(session.History, candidate);
+            if (cutIndex <= 0)
+            {
+                return false;
+            }
+
+            session.Summary = BuildDeterministicSummary(session.Summary, session.History, cutIndex, maxSummaryChars, snippetChars);
+            session.History.RemoveRange(0, cutIndex);
+            ResetUsageTracking(session);
+            return true;
+        }
+
+        internal static string BuildDeterministicSummary(
+            string? existingSummary,
+            IReadOnlyList<ChatMessage> history,
+            int cutIndex,
+            int maxSummaryChars,
+            int snippetChars)
+        {
+            var lines = new List<string>();
+            if (!string.IsNullOrWhiteSpace(existingSummary))
+            {
+                lines.Add(existingSummary!.Trim());
+            }
+
+            int maxSnippet = Math.Max(40, snippetChars);
+            for (int i = 0; i < cutIndex; i++)
+            {
+                ChatMessage msg = history[i];
+                if (msg == null)
+                {
+                    continue;
+                }
+
+                if (msg.Role == ChatRole.Assistant)
+                {
+                    var line = new StringBuilder();
+                    if (msg.ToolCalls != null && msg.ToolCalls.Count > 0)
+                    {
+                        var names = new List<string>(msg.ToolCalls.Count);
+                        for (int j = 0; j < msg.ToolCalls.Count; j++)
+                        {
+                            string? fn = msg.ToolCalls[j]?.Function?.Name;
+                            if (!string.IsNullOrEmpty(fn))
+                            {
+                                names.Add(fn!);
+                            }
+                        }
+
+                        if (names.Count > 0)
+                        {
+                            line.Append("[tools: ").Append(string.Join(", ", names)).Append(']');
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(msg.Content))
+                    {
+                        if (line.Length > 0)
+                        {
+                            line.Append(' ');
+                        }
+
+                        line.Append(ClipSnippet(msg.Content!, maxSnippet));
+                    }
+
+                    if (line.Length > 0)
+                    {
+                        lines.Add(line.ToString());
+                    }
+                }
+                else if (msg.Role == ChatRole.User && !string.IsNullOrWhiteSpace(msg.Content))
+                {
+                    lines.Add("U: " + ClipSnippet(msg.Content!, maxSnippet));
+                }
+            }
+
+            if (lines.Count == 0)
+            {
+                return existingSummary ?? string.Empty;
+            }
+
+            int cap = Math.Max(200, maxSummaryChars);
+            var kept = new List<string>();
+            int total = 0;
+            for (int i = lines.Count - 1; i >= 0; i--)
+            {
+                string line = lines[i];
+                int add = line.Length + (kept.Count > 0 ? 1 : 0);
+                if (total + add > cap)
+                {
+                    if (kept.Count == 0)
+                    {
+                        kept.Add(line.Substring(Math.Max(0, line.Length - cap)));
+                    }
+
+                    break;
+                }
+
+                kept.Add(line);
+                total += add;
+            }
+
+            kept.Reverse();
+            return string.Join("\n", kept);
+        }
+
+        private IDictionary<string, object>? BuildSummaryExtraBodyParameters()
+        {
+            Dictionary<string, object>? extra = null;
+            if (Options.SummarizationExtraBodyParameters != null && Options.SummarizationExtraBodyParameters.Count > 0)
+            {
+                extra = new Dictionary<string, object>(Options.SummarizationExtraBodyParameters, StringComparer.Ordinal);
+            }
+
+            if (!string.IsNullOrWhiteSpace(Options.SummarizationReasoningEffort))
+            {
+                extra ??= new Dictionary<string, object>(StringComparer.Ordinal);
+                if (!extra.ContainsKey("reasoning_effort"))
+                {
+                    extra["reasoning_effort"] = Options.SummarizationReasoningEffort!;
+                }
+            }
+
+            return extra;
+        }
+
+        private static void ResetUsageTracking(AgentSession session)
+        {
+            session.HasActualUsage = false;
+            session.LastPromptTokens = 0;
+            session.LastCompletionTokens = 0;
+            session.HistoryCountAtLastUsage = 0;
+        }
+
+        private static string ClipSnippet(string text, int maxLen)
+        {
+            string flat = text.Replace("\r", " ").Replace("\n", " ").Trim();
+            return flat.Length <= maxLen ? flat : flat.Substring(0, maxLen) + "...";
         }
     }
 }

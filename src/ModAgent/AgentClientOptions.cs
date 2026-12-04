@@ -65,5 +65,18 @@ namespace ModAgent
         public ChatRole LiveContextMessageRole { get; set; } = ChatRole.User;
 
         public string LiveContextMessagePrefix { get; set; } = "[Live State]\n";
+
+        /// <summary>
+        /// When true and an <c>IContextCompactor</c> is configured, automatically runs forced compaction and
+        /// retries when the provider rejects a request for context overflow (HTTP 400/413 context error) or
+        /// returns <c>finish_reason == "length"</c>.
+        /// </summary>
+        public bool EnableOverflowRecovery { get; set; } = true;
+
+        /// <summary>
+        /// When true, cancels or exceptions mid-turn roll back incomplete trailing history mutations
+        /// (preventing orphaned <c>assistant(tool_calls)</c> messages without matching <c>tool</c> results).
+        /// </summary>
+        public bool RollbackIncompleteTurnOnFailure { get; set; } = true;
     }
 }
