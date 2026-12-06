@@ -5,7 +5,7 @@ namespace ModAgent.Providers
 {
     public sealed class OpenAiProviderOptions
     {
-        public string BaseUrl { get; set; } = "http://localhost:8080";
+        public string BaseUrl { get; set; } = "http://localhost:8090";
         public string? ApiKey { get; set; }
         public string Model { get; set; } = "default";
         public double? Temperature { get; set; } = 0.7;
